@@ -32,7 +32,47 @@ const goodThumb = u => typeof u === 'string' && /^https:\/\/i\d?\.ytimg\.com\//.
 function norm(t) {
   if (!t || !t.id) return null;
   const artist = t.artist || cleanArtist(t.channel);
-  return { id: String(t.id), title: t.title || '', artist, thumb: goodThumb(t.thumb), ...(t.auto ? { auto: true } : {}) };
+  return { id: String(t.id), title: t.title || '', artist, thumb: goodThumb(t.thumb), ...(t.auto ? { auto: true } : {}), ...(t.q ? { q: true } : {}) };
+}
+
+/* ---------- imported songs ----------
+   Imported songs start without a YouTube video ("q" = not matched yet). Each one is
+   looked up the first time it plays, and the match is saved everywhere it appears. */
+const flat = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, '');
+const hashStr = s => { let h = 2166136261; for (const c of s) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
+const pendingTrack = (title, artist) => ({ id: 'q:' + hashStr(flat(artist) + '|' + flat(title)), title: title.trim(), artist: artist.trim(), thumb: '', q: true });
+function parseCSV(text) {
+  const rows = []; let row = [], f = '', inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQ) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else inQ = false; } else f += c; }
+    else if (c === '"') inQ = true;
+    else if (c === ',') { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(f); rows.push(row); row = []; f = ''; }
+    else f += c;
+  }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+function parseImport(text) {
+  let name = ''; const out = [], seen = new Set();
+  const add = (title, artist) => { if (!title || !title.trim()) return; const t = pendingTrack(title, artist || ''); if (!seen.has(t.id)) { seen.add(t.id); out.push(t); } };
+  const first = text.split(/\r?\n/, 1)[0];
+  if (/track name/i.test(first) && first.includes(',')) {
+    // CSV export (e.g. Exportify): use its "Track Name" and "Artist Name(s)" columns.
+    const rows = parseCSV(text), head = rows.shift().map(h => h.trim().toLowerCase());
+    const ti = head.indexOf('track name'), ai = head.findIndex(h => h.startsWith('artist name'));
+    for (const r of rows) add(r[ti], ai >= 0 ? (r[ai] || '').replace(/;/g, ', ') : '');
+    return { name, tracks: out };
+  }
+  for (let line of text.split(/\r?\n/)) {
+    line = line.trim(); if (!line) continue;
+    const pm = line.match(/^playlist\s*:\s*(.+)$/i); if (pm) { name = pm[1].trim(); continue; }
+    line = line.replace(/^\d+\s*[.)]\s*/, '');
+    const m = line.match(/^(.*\S)\s+[—–]\s+(.+)$/) || line.match(/^(.*\S)\s+-\s+(.+)$/) || line.match(/^(.*\S)\s+by\s+(.+)$/i);
+    if (m) add(m[1], m[2]); else add(line, '');
+  }
+  return { name, tracks: out };
 }
 
 /* ---------- state ---------- */
@@ -95,6 +135,47 @@ const errText = e => ({
   badkey: 'Google rejected your YouTube key. Check it in Settings.',
   offline: "Can't reach YouTube. Check your connection."
 }[e.message] || 'Search failed: ' + e.message);
+
+/* ---------- matching imported songs to YouTube ---------- */
+const baseTitle = t => t.title.replace(/\s*[\(\[](feat|ft|with)\b[^\)\]]*[\)\]]/gi, '').replace(/\s+-\s+.*\b(remaster(ed)?|version|edit|mono|stereo)\b.*$/i, '').trim() || t.title;
+const firstArtist = t => (t.artist || '').split(/,|&|\s+(?:feat\.?|ft\.?|x)\s+/i)[0].trim();
+function pickMatch(items, t) {
+  const ti = flat(baseTitle(t)), ar = flat(firstArtist(t));
+  let best = null, bestS = -1e9;
+  items.filter(x => !JUNK.test(x.raw || x.title)).slice(0, 8).forEach((x, i) => {
+    const raw = flat(x.raw || x.title), ch = flat(x.artist);
+    let s = -i * 0.1;
+    if (ti && raw.includes(ti)) s += 3;
+    if (ar && (ch.includes(ar) || ar.includes(ch) || raw.includes(ar))) s += 2;
+    for (const w of ['live', 'cover', 'remix', 'instrumental']) if (new RegExp('\\b' + w + '\\b', 'i').test(x.raw || '') && !new RegExp('\\b' + w + '\\b', 'i').test(t.title)) s -= 2;
+    if (s > bestS) { bestS = s; best = x; }
+  });
+  return best;
+}
+function applyMatch(old, m) {
+  const fix = x => { if (x && x.id === old) { x.id = m.id; if (!x.thumb) x.thumb = m.thumb; delete x.q; } };
+  queue.forEach(fix); liked.forEach(fix); for (const n in lists) lists[n].forEach(fix);
+  persistQ(); save('lists', lists); save('liked', liked);
+}
+const matching = {};
+function matchTrack(t) {
+  const old = t.id;
+  if (!matching[old]) matching[old] = (async () => {
+    const best = pickMatch(await ytSearch(firstArtist(t) + ' ' + baseTitle(t)), t);
+    if (best) { applyMatch(old, best); if (t.id === old) { t.id = best.id; if (!t.thumb) t.thumb = best.thumb; delete t.q; } }
+    return best;
+  })().finally(() => { delete matching[old]; });
+  return matching[old];
+}
+async function matchAndPlay(t) {
+  let m;
+  try { m = await matchTrack(t); } catch (e) { if (cur() === t) toast(errText(e)); return; }
+  if (cur() !== t) return; // moved on while searching
+  if (!m) { toast('Couldn’t find “' + t.title + '” on YouTube. Skipping.'); setTimeout(() => { if (cur() === t) next(true); }, 900); return; }
+  playAt(idx);
+}
+// Look up the next song while this one plays, so there's no gap (and it works with the screen locked).
+function prefetchNext() { const n = queue[idx + 1]; if (n && n.q && key) matchTrack(n).catch(() => {}); }
 
 /* ---------- recommendations ---------- */
 function seedArtists() {
@@ -218,6 +299,7 @@ function renderLib() {
   } else {
     h += `<div class="vhead"><h1 class="wide">Library</h1><button class="icon" data-go="settings" aria-label="Settings">${icon('gear')}</button></div>`;
     h += `<form class="newpl" id="newpl"><input class="field" id="newplName" placeholder="New playlist name" autocomplete="off" aria-label="New playlist name"><button class="pill primary" type="submit">Create</button></form>`;
+    h += `<button class="pill soft" id="impOpen" style="width:100%;min-height:44px;margin:0 0 14px">Import songs</button>`;
     h += `<button class="libitem" data-go="pl:__liked">${likedCover()}<div><b>Liked songs</b><small>${liked.length} song${liked.length === 1 ? '' : 's'}</small></div></button>`;
     for (const n of Object.keys(lists)) h += `<button class="libitem" data-go="pl:${esc(n)}">${mosaic(lists[n])}<div><b>${esc(n)}</b><small>Playlist · ${lists[n].length} song${lists[n].length === 1 ? '' : 's'}</small></div></button>`;
   }
@@ -296,6 +378,22 @@ function settingsSheet() {
   <div class="set"><button class="toggle" id="autoS" role="switch" aria-checked="${settings.autoplay}" style="width:100%;justify-content:space-between;color:var(--ink);font-size:16px">Autoplay similar songs when the queue ends <span class="sw"></span></button></div>
   <div class="set"><b>Backup</b><p>Playlists and likes live on this device. Copy a backup now and then, and paste it here to restore or move to another browser.</p><div class="row"><button class="pill soft" id="bCopy">Copy backup</button><button class="pill soft" id="bRest">Restore</button></div><textarea class="field" id="bText" placeholder="Paste a backup here, then tap Restore" style="margin-top:10px" aria-label="Backup text"></textarea></div>`);
 }
+function importSheet() {
+  openSheet(`<h2 class="wide">Import songs</h2>
+  <div class="set"><p>Paste one song per line, like <b style="display:inline;margin:0">Song — Artist</b>. A line starting with “Playlist:” names the playlist. Each song is found on YouTube the first time it plays.</p>
+  <input class="field" id="impName" placeholder="Playlist name (optional)" autocomplete="off" aria-label="Playlist name" style="width:100%">
+  <textarea class="field" id="impText" placeholder="Playlist: Road trip&#10;1. Housewife — Tate McRae&#10;2. Stop The Wedding! — Ashe" style="margin-top:10px;height:200px" aria-label="Songs to import"></textarea>
+  <div class="row" style="margin-top:10px"><button class="pill primary" id="impGo" style="min-height:44px">Import</button></div></div>`);
+}
+function doImport() {
+  const { name: parsed, tracks } = parseImport($('impText').value);
+  if (!tracks.length) { toast('Paste at least one song first.'); return; }
+  const want = $('impName').value.trim() || parsed || 'Imported playlist';
+  let name = want; for (let n = 2; lists[name]; n++) name = want + ' ' + n;
+  lists[name] = tracks; save('lists', lists);
+  closeSheet(); libOpen = name; show('lib');
+  toast('Imported ' + tracks.length + ' song' + (tracks.length === 1 ? '' : 's'));
+}
 
 /* ---------- global clicks ---------- */
 document.addEventListener('click', async e => {
@@ -337,6 +435,8 @@ document.addEventListener('click', async e => {
     return;
   }
   const at = e.target.closest('[data-addto]'); if (at) { addTo(at.dataset.addto); return; }
+  if (e.target.closest('#impOpen')) { importSheet(); return; }
+  if (e.target.closest('#impGo')) { doImport(); return; }
   if (e.target.closest('#bCopy')) { const data = JSON.stringify({ lists, liked, history: history.slice(-100) }); try { await navigator.clipboard.writeText(data); toast('Backup copied. Paste it into Notes to keep it.'); } catch (er) { $('bText').value = data; toast('Copy the text in the box and keep it somewhere safe.'); } return; }
   if (e.target.closest('#bRest')) { try { const d = JSON.parse($('bText').value); if (d.lists && typeof d.lists === 'object') { lists = {}; for (const n in d.lists) lists[n] = (d.lists[n] || []).map(norm).filter(Boolean); } if (Array.isArray(d.liked)) liked = d.liked.map(norm).filter(Boolean); if (Array.isArray(d.history)) history = d.history.map(norm).filter(Boolean); if (Array.isArray(d.queue) && !queue.length) { queue = d.queue.map(norm).filter(Boolean); idx = queue.length ? 0 : -1; } persistAll(); save('history', history); closeSheet(); renderView(); toast('Backup restored'); } catch (er) { toast("That doesn't look like a Spin backup."); } return; }
   if (e.target.closest('#autoS') || e.target.closest('#autoT')) { settings.autoplay = !settings.autoplay; save('settings', settings); const b = e.target.closest('[role=switch]'); b.setAttribute('aria-checked', settings.autoplay); if (!settings.autoplay) { queue = queue.filter((t, i) => i <= idx || !t.auto); persistQ(); } else topUpAutoplay(); renderNP(); return; }
@@ -464,6 +564,7 @@ function playAt(i) {
   endSong();
   idx = i; persistQ();
   const t = cur();
+  if (t.q) { if (ready && playing) player.pauseVideo(); renderNP(); renderView(); setMedia(t); matchAndPlay(t); return; }
   if (ready) player.loadVideoById(t.id);
   setTint(t); renderNP(); renderView();
   requestAnimationFrame(() => placeVideo(false));
@@ -483,7 +584,7 @@ function next(manual) {
   playing = false; renderNP(); toast("That's the end of your queue");
 }
 function prev() { if (ready && player.getCurrentTime && player.getCurrentTime() > 4) { player.seekTo(0, true); return; } if (idx > 0) playAt(idx - 1); else if (ready) player.seekTo(0, true); }
-function toggle() { if (!ready) return; if (idx < 0) { if (queue.length) playAt(0); return; } playing ? player.pauseVideo() : player.playVideo(); }
+function toggle() { if (!ready) return; if (idx < 0) { if (queue.length) playAt(0); return; } if (cur().q) { playAt(idx); return; } playing ? player.pauseVideo() : player.playVideo(); }
 $('barPlay').addEventListener('click', toggle); $('npPlay').addEventListener('click', toggle);
 $('barNext').addEventListener('click', () => next(true)); $('npNext').addEventListener('click', () => next(true));
 $('npPrev').addEventListener('click', prev);
@@ -509,7 +610,7 @@ setInterval(() => {
   if (!ready || idx < 0 || !player.getDuration) { setBadge(false); return; }
   const d = player.getDuration() || 0, c = player.getCurrentTime() || 0;
   const moving = playing && c > 0.5 && c !== lastC; lastC = c;
-  if (moving && startedId !== cur().id) { startedId = cur().id; songStart(cur()); }
+  if (moving && startedId !== cur().id) { startedId = cur().id; songStart(cur()); prefetchNext(); }
   setBadge(moving);
   $('barProg').firstElementChild.style.width = d ? (c / d * 100) + '%' : '0';
   if (isFull && !seeking) { seekR.value = d ? Math.round(c / d * 1000) : 0; $('tCur').textContent = fmt(c); }
@@ -534,7 +635,7 @@ window.onYouTubeIframeAPIReady = () => {
     width: '100%', height: '100%',
     playerVars: { playsinline: 1, rel: 0, origin: location.origin },
     events: {
-      onReady: () => { ready = true; if (cur()) { player.cueVideoById(cur().id); setTint(cur()); setMedia(cur()); } },
+      onReady: () => { ready = true; if (cur()) { if (!cur().q) player.cueVideoById(cur().id); setTint(cur()); setMedia(cur()); } },
       onStateChange: e => {
         const S = YT.PlayerState;
         if (e.data === S.PLAYING) playing = true;

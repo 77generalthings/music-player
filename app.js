@@ -163,7 +163,7 @@ function pickMatch(items, t) {
   return best;
 }
 function applyMatch(old, m) {
-  const fix = x => { if (x && x.id === old) { x.id = m.id; if (!x.thumb) x.thumb = m.thumb; delete x.q; } };
+  const fix = x => { if (x && x.id === old) { x.id = m.id; if (!x.thumb) x.thumb = m.thumb; if (m.ch) x.ch = m.ch; delete x.q; } };
   queue.forEach(fix); liked.forEach(fix); for (const n in lists) lists[n].forEach(fix);
   persistQ(); save('lists', lists); save('liked', liked);
 }
@@ -172,7 +172,7 @@ function matchTrack(t) {
   const old = t.id;
   if (!matching[old]) matching[old] = (async () => {
     const best = pickMatch(await ytSearch(firstArtist(t) + ' ' + baseTitle(t)), t);
-    if (best) { applyMatch(old, best); if (t.id === old) { t.id = best.id; if (!t.thumb) t.thumb = best.thumb; delete t.q; } }
+    if (best) { applyMatch(old, best); if (t.id === old) { t.id = best.id; if (!t.thumb) t.thumb = best.thumb; if (best.ch) t.ch = best.ch; delete t.q; } }
     return best;
   })().finally(() => { delete matching[old]; });
   return matching[old];
@@ -240,6 +240,12 @@ async function startRadio(t) {
 let chan = null;
 const isoSecs = d => { const m = /P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/.exec(d || '') || []; return (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0); };
 const fmtLong = s => s >= 3600 ? Math.floor(s / 3600) + ':' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0') : fmt(s);
+function relDate(iso) {
+  const d = new Date(iso); if (isNaN(d)) return '';
+  const full = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const days = Math.floor((Date.now() - d) / 864e5);
+  return days < 1 ? full + ' · today' : days < 2 ? full + ' · yesterday' : days < 31 ? full + ' · ' + days + ' days ago' : full;
+}
 function ago(iso) {
   const d = new Date(iso); if (isNaN(d)) return '';
   const days = Math.floor((Date.now() - d) / 864e5);
@@ -263,7 +269,8 @@ async function openChannel(t) {
   const c = chan = { title: t.artist, pod: !!t.pod, items: [], next: '', loading: true, err: '' };
   show('search');
   try {
-    const cid = await channelFor(t);
+    if (t.q) await matchTrack(t);
+    const cid = t.q ? '' : await channelFor(t);
     if (chan !== c) return;
     if (!cid) { chan = null; doSearch(t.artist); return; } // not matched to YouTube yet: fall back to a search
     const j = await yt('channels', { part: 'snippet,contentDetails', id: cid });
@@ -296,8 +303,14 @@ async function loadChan(c) {
 function renderChan() {
   const c = chan;
   let h = `<button class="back" data-chan="close">${icon('back')} ${query ? 'Search results' : 'Search'}</button>`;
-  h += `<div class="plhero">${c.thumb ? `<span class="cov round" style="background-image:url('${esc(c.thumb)}');border-radius:50%"></span>` : `<span class="cov" style="border-radius:50%"></span>`}<h1 class="wide">${esc(c.title)}</h1><span class="muted">${c.pod ? 'Podcast' : 'Artist'} · newest first</span></div>`;
-  if (c.items.length) h += `<div class="plactions"><div class="btnrow"></div><div class="btnrow"><button class="round-btn primary" data-chan="play" aria-label="Play newest">${icon('play')}</button></div></div><ul class="rows">${c.items.map((t, i) => row(t, { kind: 'chan', sub: [ago(t.date), fmtLong(t.dur)].filter(Boolean).join(' · ') }, i)).join('')}</ul>`;
+  h += `<div class="plhero">${c.thumb ? `<span class="cov round avatar" style="background-image:url('${esc(c.thumb)}');border-radius:50%"></span>` : `<span class="cov avatar" style="border-radius:50%"></span>`}<h1 class="wide">${esc(c.title)}</h1><span class="muted">${c.pod ? 'Podcast' : 'Artist'} · newest first</span></div>`;
+  if (c.items.length) {
+    const sub = t => 'Released ' + relDate(t.date) + (c.pod ? ' · ' + fmtLong(t.dur) : '');
+    h += `<div class="plactions"><div class="btnrow"></div><div class="btnrow"><button class="round-btn primary" data-chan="play" aria-label="Play newest">${icon('play')}</button></div></div>`;
+    h += `<h2 class="wide">${c.pod ? 'Latest episode' : 'Latest release'}</h2><ul class="rows chan latest">${row(c.items[0], { kind: 'chan', sub: sub(c.items[0]) }, 0)}</ul>`;
+    if (c.items.length > 1) h += `<h2 class="wide">${c.pod ? 'All episodes' : 'All songs'} · newest first</h2><ul class="rows chan">${c.items.slice(1).map((t, j) => row(t, { kind: 'chan', sub: sub(t) }, j + 1)).join('')}</ul>`;
+    h += `<p class="note" style="font-size:13px">Dates are when each one went up on YouTube. For older ${c.pod ? 'episodes' : 'songs'} that can be later than the original release.</p>`;
+  }
   if (c.loading) h += `<p class="note">Loading…</p>`;
   else if (c.err) h += `<p class="note">${esc(c.err)}</p>`;
   else if (!c.items.length && !c.next) h += `<p class="note">Nothing to play here yet.</p>`;

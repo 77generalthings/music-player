@@ -32,7 +32,7 @@ const goodThumb = u => typeof u === 'string' && /^https:\/\/i\d?\.ytimg\.com\//.
 function norm(t) {
   if (!t || !t.id) return null;
   const artist = t.artist || cleanArtist(t.channel);
-  return { id: String(t.id), title: t.title || '', artist, thumb: goodThumb(t.thumb), ...(t.auto ? { auto: true } : {}), ...(t.q ? { q: true } : {}), ...(t.pod ? { pod: true } : {}) };
+  return { id: String(t.id), title: t.title || '', artist, thumb: goodThumb(t.thumb), ...(t.auto ? { auto: true } : {}), ...(t.q ? { q: true } : {}), ...(t.pod ? { pod: true } : {}), ...(t.ch ? { ch: String(t.ch) } : {}) };
 }
 
 /* ---------- imported songs ----------
@@ -102,6 +102,20 @@ const persistAll = () => { persistQ(); save('lists', lists); save('liked', liked
 function toast(m) { const t = $('toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 2400); }
 
 /* ---------- YouTube search ---------- */
+function ytErr(j) {
+  if (!j.error) return;
+  const why = (j.error.errors && j.error.errors[0] && j.error.errors[0].reason) || '';
+  if (why === 'quotaExceeded') throw new Error('quota');
+  if (/key|forbidden|blocked|referer/i.test(why + ' ' + j.error.message)) throw new Error('badkey');
+  throw new Error(j.error.message || 'failed');
+}
+// Non-search API calls cost 1 unit each, from the big daily allowance, not the ~100 searches.
+async function yt(path, params) {
+  if (!key) throw new Error('nokey');
+  const u = 'https://www.googleapis.com/youtube/v3/' + path + '?' + new URLSearchParams({ ...params, key });
+  let j; try { j = await (await fetch(u)).json(); } catch (e) { throw new Error('offline'); }
+  ytErr(j); return j;
+}
 async function ytSearch(q, { cache = false, podcast = false } = {}) {
   if (!key) throw new Error('nokey');
   const ck = (podcast ? 'pod:' : '') + q.toLowerCase();
@@ -110,17 +124,12 @@ async function ytSearch(q, { cache = false, podcast = false } = {}) {
   const u = 'https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true' + (podcast ? '' : '&videoCategoryId=10') + '&maxResults=25&q=' + encodeURIComponent(podcast ? q + ' podcast' : q) + '&key=' + encodeURIComponent(key);
   let j;
   try { j = await (await fetch(u)).json(); } catch (e) { throw new Error('offline'); }
-  if (j.error) {
-    const why = (j.error.errors && j.error.errors[0] && j.error.errors[0].reason) || '';
-    if (why === 'quotaExceeded') throw new Error('quota');
-    if (/key|forbidden|blocked|referer/i.test(why + ' ' + j.error.message)) throw new Error('badkey');
-    throw new Error(j.error.message || 'failed');
-  }
+  ytErr(j);
   const items = (j.items || []).filter(it => it.id && it.id.videoId).map(it => {
     const artist = cleanArtist(decode(it.snippet.channelTitle));
     const raw = decode(it.snippet.title);
     const th = it.snippet.thumbnails || {};
-    return { id: it.id.videoId, title: cleanTitle(raw, artist), artist, thumb: goodThumb((th.high || th.medium || th.default || {}).url), raw, ...(podcast ? { pod: true } : {}) };
+    return { id: it.id.videoId, title: cleanTitle(raw, artist), artist, thumb: goodThumb((th.high || th.medium || th.default || {}).url), raw, ch: it.snippet.channelId, ...(podcast ? { pod: true } : {}) };
   });
   mem[ck] = items;
   if (cache) {
@@ -227,6 +236,75 @@ async function startRadio(t) {
   } catch (e) { toast(errText(e)); }
 }
 
+/* ---------- artist / podcast pages (a YouTube channel's uploads, newest first) ---------- */
+let chan = null;
+const isoSecs = d => { const m = /P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/.exec(d || '') || []; return (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0); };
+const fmtLong = s => s >= 3600 ? Math.floor(s / 3600) + ':' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0') : fmt(s);
+function ago(iso) {
+  const d = new Date(iso); if (isNaN(d)) return '';
+  const days = Math.floor((Date.now() - d) / 864e5);
+  if (days < 1) return 'Today'; if (days < 2) return 'Yesterday'; if (days < 7) return days + ' days ago';
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) });
+}
+const goodAvatar = u => typeof u === 'string' && /^https:\/\/yt3\.(ggpht|googleusercontent)\.com\//.test(u) ? u : '';
+async function channelFor(t) {
+  if (t.ch) return t.ch;
+  if (t.q) return '';
+  const j = await yt('videos', { part: 'snippet', id: t.id });
+  const ch = j.items && j.items[0] && j.items[0].snippet.channelId;
+  if (ch) { const fix = x => { if (x.id === t.id) x.ch = ch; }; t.ch = ch; queue.forEach(fix); liked.forEach(fix); history.forEach(fix); for (const n in lists) lists[n].forEach(fix); persistQ(); save('lists', lists); save('liked', liked); save('history', history); }
+  return ch || '';
+}
+const chanErr = e => /^(nokey|quota|badkey|offline)$/.test(e.message) ? errText(e) : 'Couldn’t load this page right now.';
+async function openChannel(t) {
+  if (!t) return;
+  closeNP(); closeSheet();
+  if (!key) { show('search'); toast(errText({ message: 'nokey' })); return; }
+  const c = chan = { title: t.artist, pod: !!t.pod, items: [], next: '', loading: true, err: '' };
+  show('search');
+  try {
+    const cid = await channelFor(t);
+    if (chan !== c) return;
+    if (!cid) { chan = null; doSearch(t.artist); return; } // not matched to YouTube yet: fall back to a search
+    const j = await yt('channels', { part: 'snippet,contentDetails', id: cid });
+    const c0 = j.items && j.items[0]; if (!c0) throw new Error('That page isn’t on YouTube anymore.');
+    c.id = cid; c.title = cleanArtist(decode(c0.snippet.title)) || t.artist;
+    const th = c0.snippet.thumbnails || {}; c.thumb = goodAvatar((th.medium || th.default || {}).url);
+    c.full = c0.contentDetails.relatedPlaylists.uploads; c.pl = c.full.replace(/^UU/, 'UULF'); // UULF = uploads without Shorts
+    await loadChan(c);
+  } catch (e) { if (chan === c) { c.err = chanErr(e); c.loading = false; renderSearch(); } }
+}
+async function loadChan(c) {
+  c.loading = true; c.err = ''; if (chan === c && view === 'search') renderSearch();
+  let j;
+  try { j = await yt('playlistItems', { part: 'snippet,contentDetails', playlistId: c.pl, maxResults: '50', ...(c.next ? { pageToken: c.next } : {}) }); }
+  catch (e) { if (c.pl !== c.full && !c.items.length && !['quota', 'offline', 'badkey', 'nokey'].includes(e.message)) { c.pl = c.full; return loadChan(c); } throw e; }
+  const ids = (j.items || []).map(it => it.contentDetails.videoId).filter(Boolean);
+  const v = ids.length ? await yt('videos', { part: 'status,contentDetails', id: ids.join(',') }) : { items: [] };
+  const ok = {}; for (const it of v.items || []) if (it.status.embeddable && it.status.privacyStatus !== 'private') ok[it.id] = isoSecs(it.contentDetails.duration);
+  for (const it of j.items || []) {
+    const id = it.contentDetails.videoId, dur = ok[id]; if (dur === undefined) continue;
+    const raw = decode(it.snippet.title);
+    if (!c.pod && (JUNK.test(raw) || dur < 60 || dur > 900)) continue; // artist pages: songs only
+    const th = it.snippet.thumbnails || {};
+    c.items.push({ id, title: c.pod ? raw : cleanTitle(raw, c.title), artist: c.title, thumb: goodThumb((th.high || th.medium || th.default || {}).url), ch: c.id, ...(c.pod ? { pod: true } : {}), date: it.contentDetails.videoPublishedAt || it.snippet.publishedAt, dur });
+  }
+  c.items.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  c.next = j.nextPageToken || ''; c.loading = false;
+  if (chan === c && view === 'search') renderSearch();
+}
+function renderChan() {
+  const c = chan;
+  let h = `<button class="back" data-chan="close">${icon('back')} ${query ? 'Search results' : 'Search'}</button>`;
+  h += `<div class="plhero">${c.thumb ? `<span class="cov round" style="background-image:url('${esc(c.thumb)}');border-radius:50%"></span>` : `<span class="cov" style="border-radius:50%"></span>`}<h1 class="wide">${esc(c.title)}</h1><span class="muted">${c.pod ? 'Podcast' : 'Artist'} · newest first</span></div>`;
+  if (c.items.length) h += `<div class="plactions"><div class="btnrow"></div><div class="btnrow"><button class="round-btn primary" data-chan="play" aria-label="Play newest">${icon('play')}</button></div></div><ul class="rows">${c.items.map((t, i) => row(t, { kind: 'chan', sub: [ago(t.date), fmtLong(t.dur)].filter(Boolean).join(' · ') }, i)).join('')}</ul>`;
+  if (c.loading) h += `<p class="note">Loading…</p>`;
+  else if (c.err) h += `<p class="note">${esc(c.err)}</p>`;
+  else if (!c.items.length && !c.next) h += `<p class="note">Nothing to play here yet.</p>`;
+  if (!c.loading && c.next) h += `<button class="pill soft" data-chan="more" style="width:100%;min-height:44px;margin:12px 0">${c.items.length ? 'Load older' : 'Look further back'}</button>`;
+  $('searchBody').innerHTML = h;
+}
+
 /* ---------- covers & rows ---------- */
 const coverStyle = t => { const u = goodThumb(t && t.thumb); return u ? ` style="background-image:url('${esc(u)}')"` : ''; };
 const cover = (t, cls = '') => `<span class="cov ${cls}"${coverStyle(t)}></span>`;
@@ -241,7 +319,7 @@ function row(t, ctx, i) {
   const now = cur() && cur().id === t.id;
   const k = keyOf(t, { ...ctx, i });
   const lead = ctx.num ? `<span class="num">${i + 1}</span>` : '';
-  return `<li class="trk${now ? ' now' : ''}" data-k="${k}">${lead}${cover(t)}<div class="t" data-act="play"><b><span class="eq"><i></i><i></i><i></i></span>${esc(t.title)}</b><small>${t.auto ? '<span class="tag">Autoplay</span> ' : ''}${t.pod ? '<span class="tag">Podcast</span> ' : ''}${esc(t.artist)}</small></div>`
+  return `<li class="trk${now ? ' now' : ''}" data-k="${k}">${lead}${cover(t)}<div class="t" data-act="play"><b><span class="eq"><i></i><i></i><i></i></span>${esc(t.title)}</b><small>${t.auto ? '<span class="tag">Autoplay</span> ' : ''}${t.pod && ctx.kind !== 'chan' ? '<span class="tag">Podcast</span> ' : ''}${esc(ctx.sub || t.artist)}</small></div>`
     + (ctx.noLike ? '' : `<button class="icon${isLiked(t.id) ? ' on' : ''}" data-act="like" aria-label="${isLiked(t.id) ? 'Remove from Liked songs' : 'Like'}">${icon(isLiked(t.id) ? 'heartf' : 'heart')}</button>`)
     + `<button class="icon" data-act="menu" aria-label="More options">${icon('more')}</button></li>`;
 }
@@ -265,7 +343,7 @@ function renderHome() {
   if (arts.length) {
     const firstOf = a => [...history].reverse().concat(liked).find(t => t.artist === a);
     h += `<h2 class="wide">Radio for you</h2><div class="shelf">${arts.slice(0, 6).map(a => { const t = firstOf(a); return `<button class="card" data-k="${keyOf(t, {})}" data-act="radio">${cover(t)}<b>${esc(a)} radio</b><small>${esc(a)} and similar picks</small></button>`; }).join('')}</div>`;
-    h += `<h2 class="wide">Your artists</h2><div class="shelf">${arts.map(a => `<button class="card round" data-artist="${esc(a)}">${cover(firstOf(a))}<b>${esc(a)}</b></button>`).join('')}</div>`;
+    h += `<h2 class="wide">Your artists</h2><div class="shelf">${arts.map(a => `<button class="card round" data-k="${keyOf(firstOf(a), {})}" data-act="artist">${cover(firstOf(a))}<b>${esc(a)}</b></button>`).join('')}</div>`;
   }
   if (!rec.length && key) h += `<div class="empty" style="margin-top:14px"><h3 class="wide">Find something to play</h3><p>Search for a song or artist. Spin learns what you like and fills the queue with similar music.</p><button class="pill primary" data-go="search">Search</button></div>`;
   $('homeBody').innerHTML = h;
@@ -278,6 +356,7 @@ function renderSearch() {
   const pod = smode === 'pod';
   document.querySelectorAll('[data-smode]').forEach(b => { const on = b.dataset.smode === smode; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); });
   $('q').placeholder = pod ? 'Podcasts or episodes' : 'Songs or artists';
+  if (chan) return renderChan();
   let h = '';
   if (!query) {
     if (!key) h += `<p class="note">Add your YouTube key in <button class="pill soft" data-go="settings" style="min-height:36px">Settings</button> to search.</p>`;
@@ -323,6 +402,7 @@ function renderView() { if (view === 'home') renderHome(); else if (view === 'se
 /* ---------- search ---------- */
 async function doSearch(q) {
   q = q.trim(); if (!q) return;
+  chan = null;
   query = q; $('q').value = q; $('q').blur();
   recent = [q, ...recent.filter(r => r.toLowerCase() !== q.toLowerCase())].slice(0, 8); save('recent', recent);
   searching = true; searchErr = ''; renderSearch();
@@ -336,6 +416,7 @@ $('sform').addEventListener('submit', e => { e.preventDefault(); doSearch($('q')
 $('q').addEventListener('input', () => { $('qclear').hidden = !$('q').value; if (!$('q').value) { query = ''; results = []; renderSearch(); } });
 $('qclear').addEventListener('click', () => { $('q').value = ''; query = ''; results = []; renderSearch(); $('q').focus(); });
 function goArtist(a) { closeNP(); closeSheet(); show('search'); doSearch(a); }
+const goPage = t => openChannel(t);
 
 /* ---------- queue ops ---------- */
 function insertAfterUser(t) { let i = queue.findIndex((x, j) => j > idx && x.auto); if (i < 0) i = queue.length; queue.splice(i, 0, t); }
@@ -364,7 +445,7 @@ function trackMenu(t, ctx = {}) {
   if (!ctx.isCurrent) h += a('next', 'nextup', 'Play next') + a('queue', 'queue', 'Add to queue');
   h += a('add', 'list', 'Add to playlist');
   h += a('like', isLiked(t.id) ? 'heartf' : 'heart', isLiked(t.id) ? 'Remove from Liked songs' : 'Add to Liked songs');
-  h += (t.pod ? '' : a('radio', 'radio', 'Start radio')) + a('artist', 'user', 'Go to ' + esc(t.artist));
+  h += (t.pod ? '' : a('radio', 'radio', 'Start radio')) + a('artist', 'user', (t.pod ? 'Go to podcast' : 'Go to artist') + ' · ' + esc(t.artist));
   if (ctx.kind === 'pl' && ctx.pl && ctx.pl !== '__liked') h += a('rmpl', 'trash', 'Remove from this playlist');
   if (ctx.kind === 'queue') h += a('rmq', 'x', 'Remove from queue');
   openSheet(h);
@@ -437,13 +518,15 @@ document.addEventListener('click', async e => {
     else if (act === 'queue') addQueue(t);
     else if (act === 'like') toggleLike(t);
     else if (act === 'radio') startRadio(t);
-    else if (act === 'artist') goArtist(t.artist);
+    else if (act === 'artist') goPage(t);
     else if (act === 'rmpl') { lists[ctx.pl].splice(ctx.i, 1); save('lists', lists); renderLib(); toast('Removed'); }
     else if (act === 'rmq') removeFromQueue(ctx.i);
     return;
   }
   const at = e.target.closest('[data-addto]'); if (at) { addTo(at.dataset.addto); return; }
-  const sm = e.target.closest('[data-smode]'); if (sm) { if (sm.dataset.smode !== smode) { smode = sm.dataset.smode; save('smode', smode); if (query) doSearch(query); else renderSearch(); } return; }
+  const sm = e.target.closest('[data-smode]'); if (sm) { if (sm.dataset.smode !== smode) { chan = null; smode = sm.dataset.smode; save('smode', smode); if (query) doSearch(query); else renderSearch(); } return; }
+  const cb = e.target.closest('[data-chan]');
+  if (cb && chan) { const a = cb.dataset.chan; if (a === 'close') { chan = null; renderSearch(); } else if (a === 'play' && chan.items.length) playNow(null, chan.items, 0, chan.title); else if (a === 'more') { const c = chan; loadChan(c).catch(er => { c.err = chanErr(er); c.loading = false; if (chan === c) renderSearch(); }); } return; }
   if (e.target.closest('#impOpen')) { importSheet(); return; }
   if (e.target.closest('#impGo')) { doImport(); return; }
   if (e.target.closest('#bCopy')) { const data = JSON.stringify({ lists, liked, history: history.slice(-100) }); try { await navigator.clipboard.writeText(data); toast('Backup copied. Paste it into Notes to keep it.'); } catch (er) { $('bText').value = data; toast('Copy the text in the box and keep it somewhere safe.'); } return; }
@@ -457,10 +540,12 @@ document.addEventListener('click', async e => {
   if (act === 'like') toggleLike(t);
   else if (act === 'menu') trackMenu(t, ctx);
   else if (act === 'radio') startRadio(t);
+  else if (act === 'artist') goPage(t);
   else if (act === 'play') {
     if (ctx.kind === 'queue') playAt(ctx.i);
     else if (ctx.kind === 'pl') { const isL = ctx.pl === '__liked'; const arr = isL ? liked : lists[ctx.pl]; if (settings.shuffle) { const rest = shuffle(arr.filter((_, j) => j !== ctx.i)); playNow(null, [arr[ctx.i], ...rest], 0, isL ? 'Liked songs' : ctx.pl); } else playNow(null, arr, ctx.i, isL ? 'Liked songs' : ctx.pl); }
     else if (ctx.kind === 'search') playNow(t, null, 0, 'Search: ' + query);
+    else if (ctx.kind === 'chan' && chan) playNow(null, chan.items, ctx.i, chan.title);
     else playNow(t, null, 0, ctx.from || 'Spin');
   }
 });
@@ -544,6 +629,7 @@ function renderNP() {
   $('barTitle').textContent = t.title; $('barArtist').textContent = t.artist;
   $('npTitle').textContent = t.title; $('npArtist').textContent = t.artist; $('npFrom').textContent = from;
   $('aboutArtist').textContent = 'More from ' + t.artist;
+  $('npArtistSongs').innerHTML = icon('user') + (t.pod ? 'All episodes' : 'Their songs'); $('npRadio').hidden = !!t.pod;
   const lk = isLiked(t.id);
   for (const b of [$('npLike')]) { b.innerHTML = icon(lk ? 'heartf' : 'heart'); b.classList.toggle('on', lk); b.setAttribute('aria-label', lk ? 'Remove from Liked songs' : 'Like'); }
   $('lyrLink').href = 'https://genius.com/search?q=' + encodeURIComponent(t.artist + ' ' + t.title);
@@ -598,8 +684,8 @@ $('barPlay').addEventListener('click', toggle); $('npPlay').addEventListener('cl
 $('barNext').addEventListener('click', () => next(true)); $('npNext').addEventListener('click', () => next(true));
 $('npPrev').addEventListener('click', prev);
 $('npLike').addEventListener('click', () => cur() && toggleLike(cur()));
-$('npArtist').addEventListener('click', () => cur() && goArtist(cur().artist));
-$('npArtistSongs').addEventListener('click', () => cur() && goArtist(cur().artist));
+$('npArtist').addEventListener('click', () => cur() && goPage(cur()));
+$('npArtistSongs').addEventListener('click', () => cur() && goPage(cur()));
 $('npRadio').addEventListener('click', () => cur() && startRadio(cur()));
 $('npMore').addEventListener('click', () => cur() && trackMenu(cur(), { isCurrent: true }));
 $('npShuf').addEventListener('click', () => {

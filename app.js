@@ -453,6 +453,8 @@ function songStart(t) { document.body.classList.add('song-started'); /* design c
 function songEnd(t) { document.body.classList.remove('song-started'); /* design changes for song end go here */ }
 function endSong() { if (startedId) { songEnd(cur()); startedId = null; } lastC = -1; }
 function setBadge(on) {
+  // Mute whenever the badge shows "Not playing"; unmute when it shows "Song playing".
+  if (player && player.isMuted && player.isMuted() === on) { on ? player.unMute() : player.mute(); }
   if (document.body.classList.contains('song-on') === on) return;
   document.body.classList.toggle('song-on', on);
   $('songBadge').textContent = on ? 'Song playing' : 'Not playing';

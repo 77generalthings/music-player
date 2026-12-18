@@ -33,11 +33,12 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--hot);outline-of
 #top h1 span{color:var(--hot)}
 #stage{position:relative;width:100%;aspect-ratio:16/9;max-height:28vh;background:#000;border-radius:14px;overflow:hidden;display:flex;align-items:center;justify-content:center}
 #stage iframe,#yt{position:absolute;inset:0;width:100%;height:100%}
+#stage.idle iframe{visibility:hidden}
 #idle{position:relative;z-index:1;color:var(--dim);text-align:center;padding:16px;font-size:15px}
 </style>
 <header id="top">
   <h1>Spin<span>.</span></h1>
-  <div id="stage"><div id="idle">Search for a song to start playing</div><div id="yt"></div></div>
+  <div id="stage" class="idle"><div id="idle">Search for a song to start playing</div><div id="yt"></div></div>
 </header>
 
 <style>
@@ -118,6 +119,7 @@ a{color:var(--hot2)}
 
 <style>
 #bar{border-top:1px solid var(--line);background:var(--panel);padding:8px 12px;display:flex;align-items:center;gap:10px}
+#nowi:not([src]){visibility:hidden}
 #bar img{width:44px;height:44px;border-radius:8px;object-fit:cover;flex:none;background:var(--bg)}
 #nowt{flex:1;overflow:hidden}
 #nowt b{display:block;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -292,11 +294,11 @@ function setNow(){
   if(openList)drawLists();
 }
 function playAt(i){
-  if(i<0||i>=queue.length)return;idx=i;persist();$('idle').hidden=true;
+  if(i<0||i>=queue.length)return;idx=i;persist();$('idle').hidden=true;$('stage').classList.remove('idle');
   if(ready)player.loadVideoById(queue[idx].id);
   setNow();
 }
-function stop(){idx=-1;persist();if(ready)player.stopVideo();playing=false;$('idle').hidden=false;setNow()}
+function stop(){idx=-1;persist();if(ready)player.stopVideo();playing=false;$('idle').hidden=false;$('stage').classList.add('idle');setNow()}
 function next(){if(idx+1<queue.length)playAt(idx+1);else{playing=false;setNow();toast('End of queue')}}
 function prev(){if(ready&&player.getCurrentTime&&player.getCurrentTime()>4){player.seekTo(0,true);return}if(idx>0)playAt(idx-1)}
 $('next').addEventListener('click',next);
@@ -318,7 +320,7 @@ window.onYouTubeIframeAPIReady=()=>{
     width:'100%',height:'100%',
     playerVars:{playsinline:1,rel:0,origin:location.origin},
     events:{
-      onReady:()=>{ready=true;if(idx>=0&&queue[idx]){$('idle').hidden=true;player.cueVideoById(queue[idx].id)}},
+      onReady:()=>{ready=true;if(idx>=0&&queue[idx]){$('idle').hidden=true;$('stage').classList.remove('idle');player.cueVideoById(queue[idx].id)}},
       onStateChange:e=>{
         if(e.data===YT.PlayerState.PLAYING)playing=true;
         else if(e.data===YT.PlayerState.PAUSED||e.data===YT.PlayerState.CUED)playing=false;

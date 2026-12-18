@@ -15,7 +15,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap">
-<link rel="stylesheet" href="styles.css?v=6">
+<link rel="stylesheet" href="styles.css?v=7">
 </head>
 <body>
 
@@ -54,7 +54,8 @@
 
   <section class="view" id="v-search">
     <div class="vhead"><h1 class="wide">Search</h1></div>
-    <div class="sbox"><form id="sform" role="search"><svg><use href="#i-search"/></svg><input id="q" type="search" placeholder="Songs or artists" autocomplete="off" enterkeyhint="search" aria-label="Search songs or artists"><button type="button" id="qclear" aria-label="Clear search" hidden><svg><use href="#i-x"/></svg></button></form></div>
+    <div class="sbox"><form id="sform" role="search"><svg><use href="#i-search"/></svg><input id="q" type="search" placeholder="Songs or artists" autocomplete="off" enterkeyhint="search" aria-label="Search"><button type="button" id="qclear" aria-label="Clear search" hidden><svg><use href="#i-x"/></svg></button></form></div>
+    <div class="chips smode"><button class="chip" data-smode="music" aria-pressed="true">Music</button><button class="chip" data-smode="pod" aria-pressed="false">Podcasts</button></div>
     <div id="searchBody"></div>
   </section>
 
@@ -131,6 +132,6 @@
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="songBadge" aria-hidden="true">Not playing</div>
 
-<script src="app.js?v=6"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>

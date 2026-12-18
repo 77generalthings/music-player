@@ -32,7 +32,7 @@ const goodThumb = u => typeof u === 'string' && /^https:\/\/i\d?\.ytimg\.com\//.
 function norm(t) {
   if (!t || !t.id) return null;
   const artist = t.artist || cleanArtist(t.channel);
-  return { id: String(t.id), title: t.title || '', artist, thumb: goodThumb(t.thumb), ...(t.auto ? { auto: true } : {}), ...(t.q ? { q: true } : {}) };
+  return { id: String(t.id), title: t.title || '', artist, thumb: goodThumb(t.thumb), ...(t.auto ? { auto: true } : {}), ...(t.q ? { q: true } : {}), ...(t.pod ? { pod: true } : {}) };
 }
 
 /* ---------- imported songs ----------
@@ -87,6 +87,7 @@ let recent = load('recent', []);
 let settings = Object.assign({ autoplay: true, shuffle: false, repeat: 0 }, load('settings', {}));
 let from = load('from', 'Your queue');
 let recCache = load('rc', {});
+let smode = load('smode', 'music'); // search mode: 'music' or 'pod'
 let view = 'home', libOpen = null, query = '', results = [], searching = false, searchErr = '';
 let player = null, ready = false, playing = false, seeking = false, fetchingRec = false, countedId = null;
 const mem = {};
@@ -101,12 +102,12 @@ const persistAll = () => { persistQ(); save('lists', lists); save('liked', liked
 function toast(m) { const t = $('toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 2400); }
 
 /* ---------- YouTube search ---------- */
-async function ytSearch(q, { cache = false } = {}) {
+async function ytSearch(q, { cache = false, podcast = false } = {}) {
   if (!key) throw new Error('nokey');
-  const ck = q.toLowerCase();
+  const ck = (podcast ? 'pod:' : '') + q.toLowerCase();
   if (mem[ck]) return mem[ck];
   if (cache && recCache[ck] && Date.now() - recCache[ck].at < 864e5) return (mem[ck] = recCache[ck].items);
-  const u = 'https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&videoCategoryId=10&maxResults=25&q=' + encodeURIComponent(q) + '&key=' + encodeURIComponent(key);
+  const u = 'https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true' + (podcast ? '' : '&videoCategoryId=10') + '&maxResults=25&q=' + encodeURIComponent(podcast ? q + ' podcast' : q) + '&key=' + encodeURIComponent(key);
   let j;
   try { j = await (await fetch(u)).json(); } catch (e) { throw new Error('offline'); }
   if (j.error) {
@@ -119,7 +120,7 @@ async function ytSearch(q, { cache = false } = {}) {
     const artist = cleanArtist(decode(it.snippet.channelTitle));
     const raw = decode(it.snippet.title);
     const th = it.snippet.thumbnails || {};
-    return { id: it.id.videoId, title: cleanTitle(raw, artist), artist, thumb: goodThumb((th.high || th.medium || th.default || {}).url), raw };
+    return { id: it.id.videoId, title: cleanTitle(raw, artist), artist, thumb: goodThumb((th.high || th.medium || th.default || {}).url), raw, ...(podcast ? { pod: true } : {}) };
   });
   mem[ck] = items;
   if (cache) {
@@ -180,14 +181,14 @@ function prefetchNext() { const n = queue[idx + 1]; if (n && n.q && key) matchTr
 /* ---------- recommendations ---------- */
 function seedArtists() {
   const seen = new Set(), out = [];
-  for (const t of [...history].reverse().concat([...liked].reverse())) { const a = t.artist; if (a && !seen.has(a.toLowerCase())) { seen.add(a.toLowerCase()); out.push(a); } if (out.length >= 20) break; }
+  for (const t of [...history].reverse().concat([...liked].reverse())) { if (t.pod) continue; const a = t.artist; if (a && !seen.has(a.toLowerCase())) { seen.add(a.toLowerCase()); out.push(a); } if (out.length >= 20) break; }
   return out;
 }
 async function recommend(base) {
   const avoid = new Set(history.slice(-150).map(t => t.id).concat(queue.map(t => t.id)));
   const pool = seedArtists();
   const seeds = [];
-  if (base && base.artist) seeds.push(base.artist);
+  if (base && base.artist && !base.pod) seeds.push(base.artist);
   if (pool.length) seeds.push(pick(pool.slice(0, 8)), pick(pool));
   if (Math.random() < 0.45 && seeds.length > 1) seeds.reverse();
   const variants = ['', ' songs', ' best songs', ' music'];
@@ -201,7 +202,7 @@ async function recommend(base) {
   return null;
 }
 async function topUpAutoplay() {
-  if (!settings.autoplay || fetchingRec || settings.repeat === 1 || !key) return;
+  if (!settings.autoplay || fetchingRec || settings.repeat === 1 || !key || (queue[queue.length - 1] || {}).pod) return;
   fetchingRec = true;
   try {
     for (let n = 0; n < 3 && queue.length - 1 - idx < 3; n++) {
@@ -240,7 +241,7 @@ function row(t, ctx, i) {
   const now = cur() && cur().id === t.id;
   const k = keyOf(t, { ...ctx, i });
   const lead = ctx.num ? `<span class="num">${i + 1}</span>` : '';
-  return `<li class="trk${now ? ' now' : ''}" data-k="${k}">${lead}${cover(t)}<div class="t" data-act="play"><b><span class="eq"><i></i><i></i><i></i></span>${esc(t.title)}</b><small>${t.auto ? '<span class="tag">Autoplay</span> ' : ''}${esc(t.artist)}</small></div>`
+  return `<li class="trk${now ? ' now' : ''}" data-k="${k}">${lead}${cover(t)}<div class="t" data-act="play"><b><span class="eq"><i></i><i></i><i></i></span>${esc(t.title)}</b><small>${t.auto ? '<span class="tag">Autoplay</span> ' : ''}${t.pod ? '<span class="tag">Podcast</span> ' : ''}${esc(t.artist)}</small></div>`
     + (ctx.noLike ? '' : `<button class="icon${isLiked(t.id) ? ' on' : ''}" data-act="like" aria-label="${isLiked(t.id) ? 'Remove from Liked songs' : 'Like'}">${icon(isLiked(t.id) ? 'heartf' : 'heart')}</button>`)
     + `<button class="icon" data-act="menu" aria-label="More options">${icon('more')}</button></li>`;
 }
@@ -270,17 +271,21 @@ function renderHome() {
   $('homeBody').innerHTML = h;
 }
 
+const POD_TOPICS = ['Comedy', 'News', 'True crime', 'Sports', 'Tech', 'Business', 'History', 'Health', 'Faith', 'Interviews'];
 const GENRES = ['Pop', 'Hip-hop', 'Indie', 'Rock', 'R&B', 'Country', 'Worship', 'Latin', 'Lo-fi', 'Jazz', 'Afrobeats', 'Classical'];
 function renderSearch() {
   $('qclear').hidden = !$('q').value;
+  const pod = smode === 'pod';
+  document.querySelectorAll('[data-smode]').forEach(b => { const on = b.dataset.smode === smode; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); });
+  $('q').placeholder = pod ? 'Podcasts or episodes' : 'Songs or artists';
   let h = '';
   if (!query) {
     if (!key) h += `<p class="note">Add your YouTube key in <button class="pill soft" data-go="settings" style="min-height:36px">Settings</button> to search.</p>`;
     if (recent.length) h += `<h2 class="wide" style="margin-top:12px">Recent searches</h2><div class="chips">${recent.map(r => `<button class="chip" data-q="${esc(r)}">${esc(r)}</button>`).join('')}</div>`;
-    h += `<h2 class="wide">Browse</h2><div class="chips">${GENRES.map(g => `<button class="chip" data-q="${esc(g)} songs">${esc(g)}</button>`).join('')}</div>`;
+    h += `<h2 class="wide">Browse</h2><div class="chips">${pod ? POD_TOPICS.map(g => `<button class="chip" data-q="${esc(g)}">${esc(g)}</button>`).join('') : GENRES.map(g => `<button class="chip" data-q="${esc(g)} songs">${esc(g)}</button>`).join('')}</div>`;
   } else if (searching) h = `<p class="note">Searching…</p>`;
   else if (searchErr) h = `<p class="note">${esc(searchErr)}</p>`;
-  else if (!results.length) h = `<p class="note">Nothing found for “${esc(query)}”. Try the artist's name.</p>`;
+  else if (!results.length) h = `<p class="note">Nothing found for “${esc(query)}”. ${pod ? 'Try the show’s name.' : 'Try the artist’s name.'}</p>`;
   else h = `<ul class="rows">${results.map((t, i) => row(t, { kind: 'search' }, i)).join('')}</ul>`;
   $('searchBody').innerHTML = h;
 }
@@ -321,8 +326,11 @@ async function doSearch(q) {
   query = q; $('q').value = q; $('q').blur();
   recent = [q, ...recent.filter(r => r.toLowerCase() !== q.toLowerCase())].slice(0, 8); save('recent', recent);
   searching = true; searchErr = ''; renderSearch();
-  try { results = await ytSearch(q); } catch (e) { results = []; searchErr = errText(e); }
-  searching = false; if (query === q) renderSearch();
+  const mode = smode;
+  let r = [], err = '';
+  try { r = await ytSearch(q, { podcast: mode === 'pod' }); } catch (e) { err = errText(e); }
+  if (query !== q || smode !== mode) return;
+  results = r; searchErr = err; searching = false; renderSearch();
 }
 $('sform').addEventListener('submit', e => { e.preventDefault(); doSearch($('q').value); });
 $('q').addEventListener('input', () => { $('qclear').hidden = !$('q').value; if (!$('q').value) { query = ''; results = []; renderSearch(); } });
@@ -356,7 +364,7 @@ function trackMenu(t, ctx = {}) {
   if (!ctx.isCurrent) h += a('next', 'nextup', 'Play next') + a('queue', 'queue', 'Add to queue');
   h += a('add', 'list', 'Add to playlist');
   h += a('like', isLiked(t.id) ? 'heartf' : 'heart', isLiked(t.id) ? 'Remove from Liked songs' : 'Add to Liked songs');
-  h += a('radio', 'radio', 'Start radio') + a('artist', 'user', 'Go to ' + esc(t.artist));
+  h += (t.pod ? '' : a('radio', 'radio', 'Start radio')) + a('artist', 'user', 'Go to ' + esc(t.artist));
   if (ctx.kind === 'pl' && ctx.pl && ctx.pl !== '__liked') h += a('rmpl', 'trash', 'Remove from this playlist');
   if (ctx.kind === 'queue') h += a('rmq', 'x', 'Remove from queue');
   openSheet(h);
@@ -435,6 +443,7 @@ document.addEventListener('click', async e => {
     return;
   }
   const at = e.target.closest('[data-addto]'); if (at) { addTo(at.dataset.addto); return; }
+  const sm = e.target.closest('[data-smode]'); if (sm) { if (sm.dataset.smode !== smode) { smode = sm.dataset.smode; save('smode', smode); if (query) doSearch(query); else renderSearch(); } return; }
   if (e.target.closest('#impOpen')) { importSheet(); return; }
   if (e.target.closest('#impGo')) { doImport(); return; }
   if (e.target.closest('#bCopy')) { const data = JSON.stringify({ lists, liked, history: history.slice(-100) }); try { await navigator.clipboard.writeText(data); toast('Backup copied. Paste it into Notes to keep it.'); } catch (er) { $('bText').value = data; toast('Copy the text in the box and keep it somewhere safe.'); } return; }
@@ -576,7 +585,7 @@ function next(manual) {
   if (!manual && settings.repeat === 2) { player.seekTo(0, true); player.playVideo(); return; }
   if (idx + 1 < queue.length) return playAt(idx + 1);
   if (settings.repeat === 1) return playAt(0);
-  if (settings.autoplay && key) {
+  if (settings.autoplay && key && !cur().pod) {
     toast('Finding something similar…');
     recommend(cur()).then(t => { if (t) { queue.push(t); persistQ(); playAt(queue.length - 1); } else toast('No new picks right now. Try Start radio.'); }).catch(e => toast(errText(e)));
     return;

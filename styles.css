@@ -71,6 +71,8 @@ h2{font-size:20px;margin:30px 0 12px}
 .sbox svg{color:#55505a}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
 .chip{background:var(--surface);border-radius:99px;padding:0 14px;min-height:38px;font-size:14px;font-weight:500}
+.chip.on{background:var(--ink);color:var(--bg)}
+.smode{margin:10px 0 4px}
 
 /* track rows */
 .rows{list-style:none;margin:0;padding:0}

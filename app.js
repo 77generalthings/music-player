@@ -446,8 +446,20 @@ function renderNP() {
 }
 
 /* ---------- playback ---------- */
+/* Song start/end hooks. Ads are left out: during a YouTube ad the song's own clock
+   doesn't move, so a song only counts as started once its time is past 0.5s and advancing. */
+let startedId = null, lastC = -1;
+function songStart(t) { document.body.classList.add('song-started'); /* design changes for song start go here */ }
+function songEnd(t) { document.body.classList.remove('song-started'); /* design changes for song end go here */ }
+function endSong() { if (startedId) { songEnd(cur()); startedId = null; } lastC = -1; }
+function setBadge(on) {
+  if (document.body.classList.contains('song-on') === on) return;
+  document.body.classList.toggle('song-on', on);
+  $('songBadge').textContent = on ? 'Song playing' : 'Not playing';
+}
 function playAt(i) {
   if (i < 0 || i >= queue.length) return;
+  endSong();
   idx = i; persistQ();
   const t = cur();
   if (ready) player.loadVideoById(t.id);
@@ -455,7 +467,7 @@ function playAt(i) {
   requestAnimationFrame(() => placeVideo(false));
   setMedia(t); topUpAutoplay();
 }
-function stopAll() { idx = -1; queue = []; persistQ(); if (ready) player.stopVideo(); playing = false; closeNP(); renderNP(); renderView(); }
+function stopAll() { endSong(); idx = -1; queue = []; persistQ(); if (ready) player.stopVideo(); playing = false; closeNP(); renderNP(); renderView(); }
 function next(manual) {
   if (!queue.length) return;
   if (!manual && settings.repeat === 2) { player.seekTo(0, true); player.playVideo(); return; }
@@ -492,8 +504,11 @@ const seekR = $('seekR');
 seekR.addEventListener('input', () => { seeking = true; const d = ready ? player.getDuration() : 0; $('tCur').textContent = fmt(d * seekR.value / 1000); });
 seekR.addEventListener('change', () => { if (ready) { const d = player.getDuration(); player.seekTo(d * seekR.value / 1000, true); } seeking = false; });
 setInterval(() => {
-  if (!ready || idx < 0 || !player.getDuration) return;
+  if (!ready || idx < 0 || !player.getDuration) { setBadge(false); return; }
   const d = player.getDuration() || 0, c = player.getCurrentTime() || 0;
+  const moving = playing && c > 0.5 && c !== lastC; lastC = c;
+  if (moving && startedId !== cur().id) { startedId = cur().id; songStart(cur()); }
+  setBadge(moving);
   $('barProg').firstElementChild.style.width = d ? (c / d * 100) + '%' : '0';
   if (isFull && !seeking) { seekR.value = d ? Math.round(c / d * 1000) : 0; $('tCur').textContent = fmt(c); }
   if (isFull) $('tDur').textContent = fmt(d);
@@ -522,7 +537,8 @@ window.onYouTubeIframeAPIReady = () => {
         const S = YT.PlayerState;
         if (e.data === S.PLAYING) playing = true;
         else if (e.data === S.PAUSED || e.data === S.CUED) playing = false;
-        else if (e.data === S.ENDED) { playing = false; next(false); }
+        else if (e.data === S.ENDED) { playing = false; endSong(); next(false); }
+        if (!playing) setBadge(false);
         renderNP();
       },
       onError: () => { toast("This one can't play outside YouTube. Skipping."); setTimeout(() => next(true), 900); }
